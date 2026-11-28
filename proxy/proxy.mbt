@@ -634,14 +634,6 @@ priv struct TunnelStats {
 }
 
 ///|
-/// Task handles so whichever pump ends first can cancel the other (a blocked
-/// read is not guaranteed to wake when the socket is closed).
-priv struct TunnelCtl {
-  mut up_task : @async.Task[Unit]?
-  mut down_task : @async.Task[Unit]?
-}
-
-///|
 /// CONNECT: establish a blind TCP tunnel to the requested authority and pump
 /// bytes both ways until either side closes. TLS traffic passes through
 /// untouched (no MITM), so bodies are not inspectable; the monitor records
@@ -691,24 +683,15 @@ async fn handle_connect(
   flow.status = 200
   flow.reason = "Connection Established"
   let stats : TunnelStats = { up: 0, down: 0, }
-  let ctl : TunnelCtl = { up_task: None, down_task: None, }
   @async.with_task_group() <| group => {
-    let t1 = group.spawn(allow_failure=true) <| () => {
+    group.spawn_bg(allow_failure=true) <| () => {
       pump(client, upstream, stats, true)
-      match ctl.down_task {
-        Some(t) => t.cancel()
-        None => ()
-      }
+      group.return_immediately(())
     }
-    let t2 = group.spawn(allow_failure=true) <| () => {
+    group.spawn_bg(allow_failure=true) <| () => {
       pump(upstream, client, stats, false)
-      match ctl.up_task {
-        Some(t) => t.cancel()
-        None => ()
-      }
+      group.return_immediately(())
     }
-    ctl.up_task = Some(t1)
-    ctl.down_task = Some(t2)
   }
   flow.request_size = stats.up
   flow.response_size = stats.down

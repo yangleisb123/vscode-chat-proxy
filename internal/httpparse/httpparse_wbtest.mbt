@@ -54,28 +54,24 @@ test "http: header_value is case insensitive" {
 }
 
 ///|
-test "http: build_upstream_head rewrites hop-by-hop headers" {
+test "http: write_upstream_head_keepalive rewrites hop-by-hop headers" {
   let head : RequestHead = {
     http_method: "POST",
     target: "/v1/chat/completions",
     headers: [
       ("Host", "127.0.0.1:8787"),
       ("Content-Length", "10"),
-      ("Connection", "keep-alive"),
+      ("Connection", "close"),
       ("Authorization", "Bearer sk-x"),
       ("Expect", "100-continue"),
     ],
   }
-  let out = build_upstream_head(head, "api.local", 8080, 42, true)
-  assert_true(out.has_prefix("POST /v1/chat/completions HTTP/1.1\r\n"))
-  assert_true(out.contains("Host: api.local:8080\r\n"))
-  assert_true(out.contains("Content-Length: 42\r\n"))
-  assert_true(out.contains("Authorization: Bearer sk-x\r\n"))
-  assert_true(out.contains("Connection: close\r\n"))
-  assert_true(!out.contains("keep-alive"))
-  assert_true(!out.contains("Expect"))
-  assert_true(!out.contains("127.0.0.1:8787"))
-  assert_true(out.has_suffix("\r\n\r\n"))
+  let buf = @buffer.Buffer()
+  write_upstream_head_keepalive(buf, head, "api.local", 8080, 42, true)
+  assert_eq(
+    buf.to_bytes(),
+    b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.local:8080\r\nAuthorization: Bearer sk-x\r\nContent-Length: 42\r\nConnection: keep-alive\r\n\r\n",
+  )
 }
 
 ///|
@@ -91,15 +87,18 @@ test "http: parse_status_line" {
 }
 
 ///|
-test "http: build_upstream_head omits port 80 and content-length when asked" {
+test "http: write_upstream_head_keepalive omits port 80 and content-length when asked" {
   let head : RequestHead = {
     http_method: "GET",
     target: "/v1/models",
     headers: [],
   }
-  let out = build_upstream_head(head, "api.local", 80, 0, false)
-  assert_true(out.contains("Host: api.local\r\n"))
-  assert_true(!out.contains("Content-Length"))
+  let buf = @buffer.Buffer()
+  write_upstream_head_keepalive(buf, head, "api.local", 80, 0, false)
+  assert_eq(
+    buf.to_bytes(),
+    b"GET /v1/models HTTP/1.1\r\nHost: api.local\r\nConnection: keep-alive\r\n\r\n",
+  )
 }
 
 ///|

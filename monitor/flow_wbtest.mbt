@@ -191,6 +191,19 @@ async test "flow: append-log persists to temp dir, reloads, rotates, recovers tr
 }
 
 ///|
+test "flow: little-endian lengths work at unaligned offsets" {
+  let out = FixedArray::make(7, b'\x00')
+  write_u32_le(out, 1, 2)
+  out[5] = b'o'
+  out[6] = b'k'
+  let bytes = out.unsafe_reinterpret_as_bytes()
+  assert_eq(bytes, b"\x00\x02\x00\x00\x00ok")
+  assert_eq(read_lp_bytes(bytes, 1, 7), Some((b"ok", 7)))
+  assert_true(read_lp_view(bytes, 1, 6) is None)
+  assert_true(read_lp_view(b"\xff\xff\xff\x7f", 0, 4) is None)
+}
+
+///|
 async test "flow: reads each large record at its own offset after a shared flush" {
   let dir = @fs.tmpdir(prefix="vscode-chat-proxy-batch-test")
   let store = FlowStore::open(dir)

@@ -8,10 +8,6 @@ import {
 // Values
 pub fn absolute_http_target(String) -> (String, Int32, String)?
 
-pub fn build_upstream_head(RequestHead, String, Int32, Int32, Bool) -> String
-
-pub fn build_upstream_head_keepalive(RequestHead, String, Int32, Int32, Bool) -> String
-
 pub fn contains_ignore_ascii_case(StringView, StringView) -> Bool
 
 pub fn header_value(RequestHead, String) -> String?

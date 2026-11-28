@@ -292,42 +292,18 @@ fn scan_json_string(b : Bytes, pos : Int32, len : Int32) -> Int32? {
 }
 
 ///|
-fn bytes_match_at(b : Bytes, offset : Int32, pat : Bytes) -> Bool {
-  let plen = pat.length()
-  if offset + plen > b.length() {
-    return false
-  }
-  let mut i = 0
-  while i < plen {
-    if b[offset + i] != pat[i] {
-      return false
-    }
-    i += 1
-  }
-  true
-}
-
-///|
 fn json_string_eq_ascii(
   b : Bytes,
   start : Int32,
   end : Int32,
   pat : Bytes,
 ) -> Bool {
-  end - start - 2 == pat.length() && bytes_match_at(b, start + 1, pat)
+  b[start + 1:end - 1].equal_to_bytes(pat)
 }
 
 ///|
 fn json_string_has_backslash(b : Bytes, start : Int32, end : Int32) -> Bool {
-  let mut i = start + 1
-  let stop = end - 1
-  while i < stop {
-    if b[i] == b'\\' {
-      return true
-    }
-    i += 1
-  }
-  false
+  b[start + 1:end - 1].find(b"\\") is Some(_)
 }
 
 ///|
@@ -449,19 +425,19 @@ fn skip_json_value(
       }
     }
   } else if c == b't' {
-    if bytes_match_at(b, i, b"true") {
+    if b[i:].has_prefix(b"true") {
       Some(i + 4)
     } else {
       None
     }
   } else if c == b'f' {
-    if bytes_match_at(b, i, b"false") {
+    if b[i:].has_prefix(b"false") {
       Some(i + 5)
     } else {
       None
     }
   } else if c == b'n' {
-    if bytes_match_at(b, i, b"null") {
+    if b[i:].has_prefix(b"null") {
       Some(i + 4)
     } else {
       None
@@ -615,7 +591,7 @@ fn inspect_message_object(
         }
         k += 1
       }
-      if p + plen <= inner_end && bytes_match_at(b, p, spec.prefix_utf8) {
+      if b[p:inner_end].has_prefix(spec.prefix_utf8) {
         return Some((end_pos, true, AlreadyOk))
       }
       let is_empty = inner_start == inner_end

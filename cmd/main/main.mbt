@@ -29,10 +29,7 @@ fn worker_id_from_env() -> Int32? {
 /// socket via Linux `SO_REUSEPORT`.
 async fn run_supervisor(args : Array[String], workers : Int32) -> Unit {
   let exe = args[0]
-  let child_args : Array[String] = []
-  for i = 1; i < args.length(); i = i + 1 {
-    child_args.push(args[i])
-  }
+  let child_args = args[1:]
   println(
     "[proxy] starting " +
     workers.to_string() +
@@ -46,7 +43,7 @@ async fn run_supervisor(args : Array[String], workers : Int32) -> Unit {
       let _ = @process.spawn(
         group,
         exe,
-        child_args[:],
+        child_args,
         extra_env~,
         stdout=@stdio.stdout,
         stderr=@stdio.stderr,

@@ -420,11 +420,7 @@ fn parse_authority_view(
 /// (host, port, path-with-query). Returns None for non-http schemes
 /// (https needs MITM, which this proxy does not do) or malformed URLs.
 pub fn absolute_http_target(target : String) -> (String, Int32, String)? {
-  let v = target.clamped_view()
-  if !v.has_prefix("http://") {
-    return None
-  }
-  let rest = v.clamped_view(start=7)
+  guard target.strip_prefix("http://") is Some(rest) else { return None }
   let (authority, path) = match rest.find("/") {
     Some(i) => (rest.clamped_view(end=i), rest.clamped_view(start=i).to_owned())
     None => (rest, "/")
@@ -472,75 +468,4 @@ pub fn write_upstream_head_keepalive(
     buf.write_bytesview(b"\r\n")
   }
   buf.write_bytesview(b"Connection: keep-alive\r\n\r\n")
-}
-
-///|
-fn build_upstream_head_with_conn(
-  head : RequestHead,
-  upstream_host : String,
-  upstream_port : Int32,
-  body_len : Int32,
-  send_content_length : Bool,
-  conn_value : String,
-) -> String {
-  let sb = StringBuilder(capacity=256)
-  sb.write_string(head.http_method)
-  sb.write_string(" ")
-  sb.write_string(head.target)
-  sb.write_string(" HTTP/1.1\r\nHost: ")
-  sb.write_string(upstream_host)
-  if upstream_port != 80 {
-    sb.write_char(':')
-    sb.write_string(upstream_port.to_string())
-  }
-  sb.write_string("\r\n")
-  for pair in head.headers {
-    if is_managed_or_hop_by_hop(pair.0.clamped_view()) {
-      continue
-    }
-    sb.write_string(pair.0)
-    sb.write_string(": ")
-    sb.write_string(pair.1)
-    sb.write_string("\r\n")
-  }
-  if send_content_length {
-    sb.write_string("Content-Length: ")
-    sb.write_string(body_len.to_string())
-    sb.write_string("\r\n")
-  }
-  sb.write_string("Connection: ")
-  sb.write_string(conn_value)
-  sb.write_string("\r\n\r\n")
-  sb.to_string()
-}
-
-///|
-/// Like `build_upstream_head` but asks the upstream to keep the connection
-/// alive so it can be returned to the reuse pool.
-pub fn build_upstream_head_keepalive(
-  head : RequestHead,
-  upstream_host : String,
-  upstream_port : Int32,
-  body_len : Int32,
-  send_content_length : Bool,
-) -> String {
-  build_upstream_head_with_conn(
-    head, upstream_host, upstream_port, body_len, send_content_length, "keep-alive",
-  )
-}
-
-///|
-/// Rebuild the request head for the upstream connection:
-/// rewrite `Host`, force `Connection: close`, drop hop-by-hop headers
-/// and set `Content-Length` to the (possibly rewritten) body size.
-pub fn build_upstream_head(
-  head : RequestHead,
-  upstream_host : String,
-  upstream_port : Int32,
-  body_len : Int32,
-  send_content_length : Bool,
-) -> String {
-  build_upstream_head_with_conn(
-    head, upstream_host, upstream_port, body_len, send_content_length, "close",
-  )
 }

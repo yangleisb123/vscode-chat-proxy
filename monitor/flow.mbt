@@ -302,31 +302,6 @@ fn make_segment_header(gen : UInt64) -> Bytes {
 }
 
 ///|
-fn read_u32_le(b : Bytes, pos : Int32) -> Int32 {
-  let b0 = b[pos].to_int()
-  let b1 = b[pos + 1].to_int()
-  let b2 = b[pos + 2].to_int()
-  let b3 = b[pos + 3].to_int()
-  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-}
-
-///|
-fn read_u64_le(b : Bytes, pos : Int32) -> UInt64 {
-  let lo = read_u32_le(b, pos).reinterpret_as_uint().to_uint64()
-  let hi = read_u32_le(b, pos + 4).reinterpret_as_uint().to_uint64()
-  lo | (hi << 32)
-}
-
-///|
-fn check_magic(b : Bytes, pos : Int32, m : Bytes) -> Bool {
-  pos + 4 <= b.length() &&
-  b[pos] == m[0] &&
-  b[pos + 1] == m[1] &&
-  b[pos + 2] == m[2] &&
-  b[pos + 3] == m[3]
-}
-
-///|
 fn write_lp_string(buf : @buffer.Buffer, s : String) -> Unit {
   let utf8 = @utf8.encode(s)
   buf.write_int_le(utf8.length())
@@ -337,10 +312,10 @@ fn write_lp_string(buf : @buffer.Buffer, s : String) -> Unit {
 
 ///|
 fn write_u32_le(out : FixedArray[Byte], pos : Int32, value : Int32) -> Unit {
-  out[pos] = value.to_byte()
-  out[pos + 1] = (value >> 8).to_byte()
-  out[pos + 2] = (value >> 16).to_byte()
-  out[pos + 3] = (value >> 24).to_byte()
+  guard pos >= 0 && pos <= out.length() - 4 else {
+    abort("monitor: record length write exceeds buffer")
+  }
+  out.unsafe_write_uint32_le(pos, value.reinterpret_as_uint())
 }
 
 ///|
@@ -457,35 +432,23 @@ fn encode_flow_payload(
 }
 
 ///|
+fn read_lp_view(b : Bytes, pos : Int32, end : Int32) -> (BytesView, Int32)? {
+  guard b[pos:end] is [i32le(len), .. rest] && len >= 0 && len <= rest.length() else {
+    return None
+  }
+  Some((rest[:len], pos + 4 + len))
+}
+
+///|
 fn read_lp_string(b : Bytes, pos : Int32, end : Int32) -> (String, Int32)? {
-  if pos + 4 > end {
-    return None
-  }
-  let len = read_u32_le(b, pos)
-  let start = pos + 4
-  if len < 0 || start + len > end {
-    return None
-  }
-  let s = if len == 0 { "" } else { @utf8.decode_lossy(b[start:start + len]) }
-  Some((s, start + len))
+  guard read_lp_view(b, pos, end) is Some((value, next)) else { return None }
+  Some((@utf8.decode_lossy(value), next))
 }
 
 ///|
 fn read_lp_bytes(b : Bytes, pos : Int32, end : Int32) -> (Bytes, Int32)? {
-  if pos + 4 > end {
-    return None
-  }
-  let len = read_u32_le(b, pos)
-  let start = pos + 4
-  if len < 0 || start + len > end {
-    return None
-  }
-  let data = if len == 0 {
-    empty_bytes
-  } else {
-    b[start:start + len].to_owned()
-  }
-  Some((data, start + len))
+  guard read_lp_view(b, pos, end) is Some((value, next)) else { return None }
+  Some((if value.is_empty() { empty_bytes } else { value.to_owned() }, next))
 }
 
 ///|
@@ -494,11 +457,7 @@ fn read_headers_bin(
   pos : Int32,
   end : Int32,
 ) -> (Array[(String, String)], Int32)? {
-  if pos + 4 > end {
-    return None
-  }
-  let count = read_u32_le(b, pos)
-  if count < 0 || count > 4096 {
+  guard b[pos:end] is [i32le(count), ..] && count >= 0 && count <= 4096 else {
     return None
   }
   let out : Array[(String, String)] = Array(capacity=count)
@@ -521,20 +480,21 @@ fn read_headers_bin(
 ///|
 /// Decode the metadata section (`meta_bytes`) of a persisted flow record.
 fn decode_meta(b : Bytes, start : Int32, end : Int32) -> DecodedMeta? {
-  // Fixed header inside meta: 7*4 + 2*8 = 44 bytes (id, start_ms, end_ms,
-  // status, req_size, resp_size, total_snap, inj_snap, flags).
-  if start + 44 > end {
+  guard b[start:end]
+    is [
+      i32le(id),
+      u64le(start_ms),
+      u64le(end_ms),
+      i32le(status),
+      i32le(request_size),
+      i32le(response_size),
+      i32le(total_snapshot),
+      i32le(injected_snapshot),
+      i32le(flags),
+      ..,
+    ] else {
     return None
   }
-  let id = read_u32_le(b, start)
-  let start_ms = read_u64_le(b, start + 4)
-  let end_ms = read_u64_le(b, start + 12)
-  let status = read_u32_le(b, start + 20)
-  let request_size = read_u32_le(b, start + 24)
-  let response_size = read_u32_le(b, start + 28)
-  let total_snapshot = read_u32_le(b, start + 32)
-  let injected_snapshot = read_u32_le(b, start + 36)
-  let flags = read_u32_le(b, start + 40)
   let mut p = start + 44
   let (client_addr, p1) = match read_lp_string(b, p, end) {
     Some(pair) => pair
@@ -664,32 +624,27 @@ fn DecodedMeta::to_flow_without_bodies(self : DecodedMeta) -> Flow {
 }
 
 ///|
+fn decode_payload_meta(payload : Bytes) -> (DecodedMeta, Int32)? {
+  guard read_lp_view(payload, 0, payload.length()) is Some((meta, next)) else {
+    return None
+  }
+  decode_meta(payload, 4, 4 + meta.length()).map(meta => (meta, next))
+}
+
+///|
 /// Decode a full flow record payload (meta + 3 raw body blobs) into `FlowDetail`.
 fn decode_flow_detail(payload : Bytes) -> @shared.FlowDetail? {
   let plen = payload.length()
-  if plen < 4 {
-    return None
-  }
-  let meta_len = read_u32_le(payload, 0)
-  if meta_len < 0 || 4 + meta_len > plen {
-    return None
-  }
-  let meta = match decode_meta(payload, 4, 4 + meta_len) {
-    Some(m) => m
-    None => return None
-  }
-  let mut p = 4 + meta_len
+  guard decode_payload_meta(payload) is Some((meta, p)) else { return None }
   let (req_body, p1) = match read_lp_bytes(payload, p, plen) {
     Some(pair) => pair
     None => return None
   }
-  p = p1
-  let (up_body, p2) = match read_lp_bytes(payload, p, plen) {
+  let (up_body, p2) = match read_lp_bytes(payload, p1, plen) {
     Some(pair) => pair
     None => return None
   }
-  p = p2
-  let (resp_body, _) = match read_lp_bytes(payload, p, plen) {
+  let (resp_body, _) = match read_lp_bytes(payload, p2, plen) {
     Some(pair) => pair
     None => return None
   }
@@ -752,10 +707,9 @@ async fn scan_segment_file(
     return None
   }
   let hdr = file.read_exactly_at(16, position=0L) catch { _ => return None }
-  if !check_magic(hdr, 0, b"VCP1") || read_u32_le(hdr, 4) != 1 {
+  guard hdr.strip_prefix(b"VCP1") is Some([i32le(1), u64le(gen)]) else {
     return None
   }
-  let gen = read_u64_le(hdr, 8)
   let entries : Array[PersistedEntry] = []
   let mut pos : Int64 = seg_header_size
   let mut count = 0
@@ -763,12 +717,11 @@ async fn scan_segment_file(
   let mut max_inj = 0
   while pos + 12L <= fsize {
     let rec_hdr = file.read_exactly_at(12, position=pos) catch { _ => break }
-    if !check_magic(rec_hdr, 0, b"FLW1") {
+    guard rec_hdr.strip_prefix(b"FLW1")
+      is Some([i32le(payload_len), i32le(meta_len)]) else {
       break
     }
-    let payload_len = read_u32_le(rec_hdr, 4)
-    let meta_len = read_u32_le(rec_hdr, 8)
-    if payload_len < 4 || meta_len < 0 || 4 + meta_len > payload_len {
+    if payload_len < 4 || meta_len < 0 || meta_len > payload_len - 4 {
       break
     }
     let next_pos = pos + rec_header_size.to_int64() + payload_len.to_int64()
@@ -1430,18 +1383,9 @@ pub async fn FlowStore::find(self : FlowStore, id : Int32) -> Flow? {
   }
   for entry in self.persisted {
     if entry.id == id {
-      match self.read_entry_payload(entry) {
-        Some(payload) =>
-          if payload.length() >= 4 {
-            let meta_len = read_u32_le(payload, 0)
-            if meta_len >= 0 && 4 + meta_len <= payload.length() {
-              match decode_meta(payload, 4, 4 + meta_len) {
-                Some(meta) => return Some(meta.to_flow_without_bodies())
-                None => ()
-              }
-            }
-          }
-        None => ()
+      if self.read_entry_payload(entry) is Some(payload) &&
+        decode_payload_meta(payload) is Some((meta, _)) {
+        return Some(meta.to_flow_without_bodies())
       }
     }
   }

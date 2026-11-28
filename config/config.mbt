@@ -246,12 +246,7 @@ pub fn parse_address(s : String) -> Result[(String, Int32), String] {
 ///|
 /// Whether the user asked for help.
 pub fn wants_help(args : Array[String]) -> Bool {
-  for arg in args {
-    if arg == "--help" || arg == "-h" {
-      return true
-    }
-  }
-  false
+  args.contains("--help") || args.contains("-h")
 }
 
 ///|
