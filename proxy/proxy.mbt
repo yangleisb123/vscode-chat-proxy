@@ -190,7 +190,7 @@ async fn handle_connection_inner(
       }
     }
     if http_method == "CONNECT" {
-      handle_connect(client, target, headers, store, client_addr)
+      handle_connect(client, target, headers, cfg, store, client_addr)
       return
     }
     let client_keep = match meta.connection {
@@ -642,6 +642,7 @@ async fn handle_connect(
   client : @socket.Tcp,
   target : String,
   headers : Array[(String, String)],
+  cfg : @config.Config,
   store : @monitor.FlowStore,
   client_addr : String,
 ) -> Unit {
@@ -653,6 +654,43 @@ async fn handle_connect(
     }
   }
   let upstream_key = pool_key(host, port)
+  let upstream = dial_upstream(host, port, upstream_key) catch {
+    e => {
+      let flow = store.begin(
+        client_addr~,
+        http_method="CONNECT",
+        target~,
+        request_headers=headers,
+        request_body=empty_bytes,
+        intercepted=false,
+        upstream=upstream_key,
+      )
+      flow.error = Some("upstream connect failed: " + e.to_string())
+      flow.status = 502
+      flow.reason = "Bad Gateway"
+      send_simple(client, 502, "Bad Gateway")
+      store.finish(flow)
+      return
+    }
+  }
+  defer upstream.close()
+  client.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+  // CONNECT to port 80 is commonly used by HTTP stacks that want a raw
+  // end-to-end connection. Inspect only this uncommon path when recording or
+  // interception is enabled so the regular HTTP forwarding hot path remains
+  // untouched.
+  // Other CONNECT ports (including HTTPS on 443) retain the zero-copy blind
+  // tunnel implementation below.
+  if port == 80 && (store.is_recording() || store.intercept_enabled()) {
+    handle_connect_http(
+      client, upstream, host, port, target, headers, cfg, store, client_addr,
+    ) catch {
+      e => println("[proxy] CONNECT HTTP error: " + e.to_string())
+    }
+    return
+  }
+
   let flow = store.begin(
     client_addr~,
     http_method="CONNECT",
@@ -668,18 +706,6 @@ async fn handle_connect(
     }
     store.finish(flow)
   })
-  let upstream = dial_upstream(host, port, upstream_key) catch {
-    e => {
-      flow.error = Some("upstream connect failed: " + e.to_string())
-      flow.status = 502
-      flow.reason = "Bad Gateway"
-      send_simple(client, 502, "Bad Gateway")
-      store.finish(flow)
-      return
-    }
-  }
-  defer upstream.close()
-  client.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
   flow.status = 200
   flow.reason = "Connection Established"
   let stats : TunnelStats = { up: 0, down: 0, }
@@ -697,6 +723,230 @@ async fn handle_connect(
   flow.response_size = stats.down
   client.close()
   upstream.close()
+  store.finish(flow)
+}
+
+///|
+/// Handle HTTP/1.x carried inside a CONNECT tunnel to port 80. This path is
+/// deliberately separate from ordinary proxy requests and blind tunnels so
+/// traffic that does not use CONNECT pays no parsing cost. Request bodies use
+/// the same bounded reader and rewrite logic as the ordinary HTTP path.
+async fn handle_connect_http(
+  client : @socket.Tcp,
+  upstream : @socket.Tcp,
+  host : String,
+  port : Int32,
+  connect_target : String,
+  connect_headers : Array[(String, String)],
+  cfg : @config.Config,
+  store : @monitor.FlowStore,
+  client_addr : String,
+) -> Unit {
+  let key = pool_key(host, port)
+  for ;; {
+    let first = client.read_exactly(1) catch { _ => return }
+    let first_char = @utf8.decode_lossy(first).clamped_view().code_unit_at(0)
+    if first_char < 'A' || first_char > 'Z' {
+      relay_connect_blind(
+        client, upstream, first, connect_target, connect_headers, key, store, client_addr,
+      )
+      return
+    }
+    let request_line_tail = match client.read_until("\r\n") {
+      Some(line) => line
+      None => return
+    }
+    let request_line = @utf8.decode(first) + request_line_tail
+    if @httpparse.parse_request_head_block(request_line) is None {
+      let prefix = @buffer.Buffer()
+      prefix.write_bytesview(first[:])
+      prefix.write_string_utf8(request_line_tail)
+      prefix.write_bytesview(b"\r\n")
+      relay_connect_blind(
+        client,
+        upstream,
+        prefix.to_bytes(),
+        connect_target,
+        connect_headers,
+        key,
+        store,
+        client_addr,
+      )
+      return
+    }
+    let head_buf = StringBuilder(capacity=256)
+    head_buf.write_string(request_line)
+    for ;; {
+      match client.read_until("\r\n") {
+        Some("") => break
+        Some(line) => {
+          head_buf.write_string("\r\n")
+          head_buf.write_string(line)
+        }
+        None => return
+      }
+    }
+    let head_block = head_buf.to_string()
+    let (http_method, target, version, headers, meta) = match
+      @httpparse.parse_request_head_block(head_block) {
+      Some(parts) => parts
+      None => return
+    }
+    if http_method == "CONNECT" || meta.upgrade {
+      send_simple(client, 501, "Not Implemented")
+      return
+    }
+    if meta.expect_100 {
+      client.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    let body = read_request_body(client, meta)
+    let out_target = if target.clamped_view().has_prefix("http://") {
+      match @httpparse.absolute_http_target(target) {
+        Some((_, _, path)) => path
+        None => target
+      }
+    } else {
+      target
+    }
+    let intercepted = store.intercept_enabled() &&
+      @httpparse.is_chat_completions(http_method, out_target)
+    let flow = store.begin(
+      client_addr~,
+      http_method~,
+      target~,
+      request_headers=headers,
+      request_body=body,
+      intercepted~,
+      upstream=key,
+    )
+    let mut out_body = body
+    if intercepted && body.length() > 0 {
+      match rewrite_chat_body_bytes(body, cfg.system_prompt) {
+        Ok(Some(rewritten)) => {
+          out_body = rewritten
+          flow.injected = true
+          let (capped, truncated) = @monitor.cap_bytes(out_body)
+          flow.upstream_body = Some(capped)
+          flow.upstream_truncated = truncated
+        }
+        Ok(None) => ()
+        Err(msg) =>
+          println(
+            "[proxy] warning: cannot parse body as JSON, forwarding unchanged (" +
+            msg +
+            ")",
+          )
+      }
+    }
+    let send_cl = out_body.length() > 0 ||
+      http_method == "POST" ||
+      http_method == "PUT" ||
+      http_method == "PATCH"
+    let req_buf = @buffer.Buffer(
+      capacity=512 +
+        (if out_body.length() <= coalesce_body_limit {
+          out_body.length()
+        } else {
+          0
+        }),
+    )
+    @httpparse.write_upstream_head_keepalive(
+      req_buf,
+      { http_method, target: out_target, headers, },
+      host,
+      port,
+      out_body.length(),
+      send_cl,
+    )
+    let combine_body = out_body.length() > 0 &&
+      out_body.length() <= coalesce_body_limit
+    if combine_body {
+      req_buf.write_bytesview(out_body[:])
+    }
+    upstream.write(req_buf.to_bytes())
+    if !combine_body && out_body.length() > 0 {
+      upstream.write(out_body)
+    }
+    let resp_head = match upstream.read_until("\r\n\r\n") {
+      Some(b) if !b.is_empty() => b
+      _ => {
+        flow.error = Some("upstream closed without response")
+        flow.status = 502
+        flow.reason = "Bad Gateway"
+        store.finish(flow)
+        send_simple(client, 502, "Bad Gateway")
+        return
+      }
+    }
+    let (status_line, resp_headers_block) = match
+      resp_head.clamped_view().split_once("\r\n") {
+      Some((sl, hdrs)) => (sl.to_owned(), hdrs)
+      None => (resp_head, "".clamped_view())
+    }
+    let client_keep = match meta.connection {
+      Some(v) =>
+        if version == "HTTP/1.0" {
+          @httpparse.contains_ignore_ascii_case(v.clamped_view(), "keep-alive")
+        } else {
+          !@httpparse.contains_ignore_ascii_case(v.clamped_view(), "close")
+        }
+      None => version != "HTTP/1.0"
+    }
+    let (framed, reusable) = forward_response_head_and_body(
+      client, upstream, flow, status_line, resp_headers_block, client_keep, http_method,
+      true,
+    ) catch {
+      e => {
+        flow.error = Some("response aborted: " + e.to_string())
+        store.finish(flow)
+        return
+      }
+    }
+    store.finish(flow)
+    if !(client_keep && framed && reusable) {
+      return
+    }
+  }
+}
+
+///|
+/// Resume an opaque CONNECT tunnel after a short protocol sniff. The prefix is
+/// kept as bytes so binary protocols on port 80 are forwarded unchanged.
+async fn relay_connect_blind(
+  client : @socket.Tcp,
+  upstream : @socket.Tcp,
+  prefix : Bytes,
+  connect_target : String,
+  connect_headers : Array[(String, String)],
+  key : String,
+  store : @monitor.FlowStore,
+  client_addr : String,
+) -> Unit {
+  let stats : TunnelStats = { up: prefix.length(), down: 0, }
+  upstream.write(prefix)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(allow_failure=true) <| () => {
+      pump(client, upstream, stats, true)
+      group.return_immediately(())
+    }
+    group.spawn_bg(allow_failure=true) <| () => {
+      pump(upstream, client, stats, false)
+      group.return_immediately(())
+    }
+  }
+  let flow = store.begin(
+    client_addr~,
+    http_method="CONNECT",
+    target=connect_target,
+    request_headers=connect_headers,
+    request_body=empty_bytes,
+    intercepted=false,
+    upstream=key,
+  )
+  flow.status = 200
+  flow.reason = "Connection Established"
+  flow.request_size = stats.up
+  flow.response_size = stats.down
   store.finish(flow)
 }
 

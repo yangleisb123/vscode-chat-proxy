@@ -42,6 +42,8 @@
 - `GET /v1/... HTTP/1.1` + `Host: host:port`（origin-form）→ 按 `Host` 头转发；
 - `CONNECT host:443 HTTP/1.1`（HTTPS）→ 建立**盲隧道**双向透传字节。TLS 端到端加密，
   **不做 MITM，故 HTTPS 的 body 无法检查/改写**；监控只记录该连接与上下行字节数。
+- `CONNECT host:80` → 监控或拦截启用时解析隧道内的明文 HTTP，每个请求分别记录并可应用拦截规则；
+  监控关闭且拦截关闭时仍使用盲隧道透传。
   如需改写 HTTPS 请求，请让客户端走明文 HTTP 到代理，或改用反向代理模式指向明文上游。
 
 **反向代理（可选）**：加 `--upstream host:port`（或 `.env` 的 `UPSTREAM_HOST/PORT`）后，
@@ -335,9 +337,10 @@ test/                   # mock 上游（Node.js）+ 监控页面截图
 
 - 上游必须是 **HTTP**（明文）。如需代理 HTTPS 上游，可在上游侧放一个 TLS 终结
   （如 nginx/stunnel），或让客户端继续直连 HTTPS、仅把本地 HTTP 网关挂在代理后面。
-- 不支持 `CONNECT`（HTTPS 隧道）与 WebSocket/`Upgrade` 请求（分别返回 405/501）。
+- CONNECT 到 HTTPS 端口只做盲隧道透传，不解密 TLS；CONNECT 到 `:80` 的明文 HTTP 受支持，
+  但隧道内 WebSocket/`Upgrade` 请求不支持。
 - 每个连接只处理一个请求（`Connection: close`）；对 API 调用场景无实际影响。
 - 请求体缓冲上限 64 MiB。
 - 只检查**第一条** system 消息；`developer` role 不视为 system。
 - 监控数据存系统临时目录的 SQLite 文件（最近 200 行、每 body 256 KiB），重启后自动加载；
-  临时目录被系统清理时历史会丢失。被代理拒绝的请求（CONNECT/Upgrade/坏请求行）不进监控列表。
+  临时目录被系统清理时历史会丢失。被代理拒绝的请求（Upgrade/坏请求行）不进监控列表。
